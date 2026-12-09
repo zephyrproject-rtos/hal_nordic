@@ -535,3 +535,47 @@ int IRONSIDE_SE_MPCCONF_FINISH_INIT_FUNC_ATTR ironside_se_mpcconf_finish_init(vo
 
 	return status;
 }
+
+int ironside_se_oicr_read(uint32_t word_offset, uint32_t word_count, uint32_t *dst)
+{
+	int status;
+	struct ironside_se_call_buf *buf = ironside_se_call_alloc();
+
+	buf->id = IRONSIDE_SE_CALL_ID_OICR_READ_V1;
+	buf->args[IRONSIDE_SE_OICR_READ_REQ_IDX_WORD_OFFSET] = word_offset;
+	buf->args[IRONSIDE_SE_OICR_READ_REQ_IDX_WORD_COUNT] = word_count;
+	buf->args[IRONSIDE_SE_OICR_READ_REQ_IDX_DST] = (uint32_t)dst;
+
+	ironside_se_call_dispatch(buf);
+
+	status = buf->status;
+	if (status == IRONSIDE_SE_CALL_STATUS_RSP_SUCCESS) {
+		status = buf->args[IRONSIDE_SE_OICR_READ_RSP_IDX_RETCODE];
+	}
+
+	ironside_se_call_release(buf);
+
+	return status;
+}
+
+int ironside_se_oicr_write(uint32_t word_offset, uint32_t word_count, const uint32_t *src)
+{
+	int status;
+	struct ironside_se_call_buf *buf = ironside_se_call_alloc();
+
+	buf->id = IRONSIDE_SE_CALL_ID_OICR_WRITE_V1;
+	buf->args[IRONSIDE_SE_OICR_WRITE_REQ_IDX_WORD_OFFSET] = word_offset;
+	buf->args[IRONSIDE_SE_OICR_WRITE_REQ_IDX_WORD_COUNT] = word_count;
+	buf->args[IRONSIDE_SE_OICR_WRITE_REQ_IDX_SRC] = (uint32_t)src;
+
+	ironside_se_call_dispatch(buf);
+
+	status = buf->status;
+	if (status == IRONSIDE_SE_CALL_STATUS_RSP_SUCCESS) {
+		status = buf->args[IRONSIDE_SE_OICR_WRITE_RSP_IDX_RETCODE];
+	}
+
+	ironside_se_call_release(buf);
+
+	return status;
+}

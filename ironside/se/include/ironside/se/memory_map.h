@@ -95,27 +95,20 @@ extern "C" {
  * @{
  */
 
-/** Size in bytes of the update blob (manifest, key, signature, and firmware). */
-#define IRONSIDE_SE_UPDATE_BLOB_SIZE (160 * 1024)
+#if defined(NRF54H20_XXAA) || defined(__DOXYGEN__)
 
-#if defined(NRF54H20_XXAA)
-
+/** Size in bytes of the update blob (manifest, key, signature, and firmware) (nRF54H20). */
+#define IRONSIDE_SE_UPDATE_BLOB_SIZE   (160 * 1024)
 /** Minimum base address for placing an IronSide SE update (nRF54H20). */
 #define IRONSIDE_SE_UPDATE_MIN_ADDRESS (0x0E100000)
 /** Maximum end address for an IronSide SE update region (nRF54H20). */
 #define IRONSIDE_SE_UPDATE_MAX_ADDRESS (0x0E200000 - IRONSIDE_SE_UPDATE_BLOB_SIZE)
 
-#elif defined(NRF9230_ENGB_XXAA)
-
-/** Minimum base address for placing an IronSide SE update (nRF9230). */
-#define IRONSIDE_SE_UPDATE_MIN_ADDRESS (0x0E600000)
-/** Maximum end address for an IronSide SE update region (nRF9230). */
-#define IRONSIDE_SE_UPDATE_MAX_ADDRESS (0x0E72F000 - IRONSIDE_SE_UPDATE_BLOB_SIZE)
-
 #elif defined(NRF9220_XXAA)
 
+/** Size in bytes of the update blob (manifest, key, signature, and firmware) (nRF9220). */
+#define IRONSIDE_SE_UPDATE_BLOB_SIZE   (252 * 1024)
 #define IRONSIDE_SE_UPDATE_MIN_ADDRESS (0x0E400000)
-#define IRONSIDE_SE_UPDATE_BLOB_SIZE   (160 * 1024)
 #define IRONSIDE_SE_UPDATE_MAX_ADDRESS (0x0E52F000 - IRONSIDE_SE_UPDATE_BLOB_SIZE)
 
 #endif
