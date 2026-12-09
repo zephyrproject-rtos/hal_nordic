@@ -812,8 +812,9 @@ def check_if_invalid_register_config(conf: ConfEntry) -> ValidationStatus:
         ):
             # For these registers the default state should have all user programmable bits set to 1.
             # Therefore, user programmable bits that are zero in the default value can be considered
-            # not implemented/programmable.
-            conf_bad_bits = (conf.masked_value ^ conf.masked_default_value) & conf.mask
+            # not implemented/programmable. Clearing implemented bits is allowed (it powers off or
+            # disables retention for that region); only setting unimplemented bits is an error.
+            conf_bad_bits = conf.masked_value & ~conf.masked_default_value & conf.mask
             if conf_bad_bits:
                 status = ValidationStatus.MEMCONF_POWER_REGION_NOT_PRESENT
                 conf.status |= status

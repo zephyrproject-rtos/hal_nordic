@@ -54,18 +54,32 @@ extern "C" {
 
 /** Length of the update manifest in bytes */
 #define IRONSIDE_SE_UPDATE_MANIFEST_LENGTH  (256)
-/** Length of the update public key in bytes. */
+/** Length of the @ref ironside_se_update_blob.pubkey field in bytes.
+ *
+ * This is the size of the field, not of the key. A larger key is carried
+ * elsewhere in the blob instead.
+ */
 #define IRONSIDE_SE_UPDATE_PUBKEY_LENGTH    (32)
-/** Length of the update signature in bytes. */
+/** Length of the @ref ironside_se_update_blob.signature field in bytes.
+ *
+ * This is the size of the field, not of the signature. A larger signature is
+ * carried elsewhere in the blob instead.
+ */
 #define IRONSIDE_SE_UPDATE_SIGNATURE_LENGTH (64)
 
-/** @brief IronSide SE update blob (maximum size @ref IRONSIDE_SE_UPDATE_BLOB_SIZE). */
+/** @brief IronSide SE update blob (maximum size @ref IRONSIDE_SE_UPDATE_BLOB_SIZE).
+ *
+ * The public key and the signature only occupy their fields while they are small enough
+ * to fit. Larger ones are placed beyond the firmware payload when the update is packaged,
+ * and SDFW locates them from the manifest. A blob can therefore extend past the end of the
+ * firmware payload, so treat it as opaque and bounded by @ref IRONSIDE_SE_UPDATE_BLOB_SIZE.
+ */
 struct ironside_se_update_blob {
 	/** Update manifest (@ref IRONSIDE_SE_UPDATE_MANIFEST_LENGTH bytes). */
 	uint8_t manifest[IRONSIDE_SE_UPDATE_MANIFEST_LENGTH];
-	/** Update signing public key (@ref IRONSIDE_SE_UPDATE_PUBKEY_LENGTH bytes). */
+	/** Update signing public key, filled with 0xFF when it does not fit this field. */
 	uint8_t pubkey[IRONSIDE_SE_UPDATE_PUBKEY_LENGTH];
-	/** Signature over the update (@ref IRONSIDE_SE_UPDATE_SIGNATURE_LENGTH bytes). */
+	/** Signature over the update, filled with 0xFF when it does not fit this field. */
 	uint8_t signature[IRONSIDE_SE_UPDATE_SIGNATURE_LENGTH];
 	/** Firmware image payload (variable size). */
 	uint32_t firmware[];
@@ -1049,6 +1063,201 @@ int ironside_se_mpcconf_radioram_access(enum ironside_se_mpcconf_radioram_access
  * @returns Positive status from @ref ironside_se_call_status_codes if reported by IronSide call.
  */
 int ironside_se_mpcconf_finish_init(void);
+
+/** @} */
+
+/**
+ * @defgroup ironside_se_ipc_oicr OICR
+ * @ingroup ironside_se_ipc
+ *
+ * The OICR (OTP Image Configuration Region) is a one-time programmable region of OTP that
+ * holds device and image configuration data. It is addressed as an array of 32-bit words,
+ * where word 0 is the first word of the region.
+ *
+ * Both APIs serialize against all other OTP operations in IronSide SE, so a call may be
+ * rejected while another OTP operation is in progress.
+ *
+ * @{
+ */
+
+/**
+ * @defgroup ironside_se_oicr_errors Error codes
+ * @ingroup ironside_se_ipc_oicr
+ *
+ * The APIs in this group return the negated value of these codes. A code is only returned
+ * by the operations noted in its description.
+ *
+ * @{
+ */
+
+/**
+ * Read/Write: The request is malformed.
+ *
+ * Returned when @c word_count is zero, when the caller's buffer is NULL or not 4-byte
+ * aligned, or when the requested range is not fully contained within the OICR. The range is
+ * checked as a whole, so a request is rejected if @c word_offset + @c word_count extends
+ * past the end of the region, even when @c word_offset alone is a valid offset.
+ */
+#define IRONSIDE_SE_OICR_ERROR_INVALID_PARAM      (1)
+/**
+ * Read/Write: The requested OICR word range is not accessible for this operation.
+ *
+ * Returned when the range is not fully contained within a single OICR sub-region, when that
+ * sub-region does not admit the calling domain, or when its permission mask does not grant
+ * read (read) or write (write) access. A request that straddles a sub-region boundary is
+ * rejected even when the calling domain is admitted by both sub-regions.
+ */
+#define IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_OICR (2)
+/**
+ * Write: The source buffer is outside of the permitted ranges of the calling domain.
+ *
+ * Returned when the calling domain may not read @c src for the full @c word_count words.
+ * This indicates a problem with the caller's own buffer, not with the OICR range.
+ */
+#define IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_SRC  (3)
+/**
+ * Read: The destination buffer is outside of the permitted ranges of the calling domain.
+ *
+ * Returned when the calling domain may not write @c dst for the full @c word_count words.
+ * This indicates a problem with the caller's own buffer, not with the OICR range. The
+ * counterpart for a write is @c IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_SRC; a write never
+ * reports the OICR range through this code, it uses
+ * @c IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_OICR.
+ */
+#define IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_DST  (4)
+/**
+ * Read/Write: The OTP is in use by another operation and did not become available within
+ * the timeout.
+ *
+ * This is a transient condition. The call may be retried.
+ */
+#define IRONSIDE_SE_OICR_ERROR_BUSY               (5)
+/**
+ * Read/Write: The OTP controller did not become ready within the timeout.
+ *
+ * On write, this code means the operation was aborted part-way through. The words written
+ * before the timeout remain programmed, so the requested range may be left partially
+ * written and cannot be reprogrammed.
+ */
+#define IRONSIDE_SE_OICR_ERROR_TIMEOUT            (6)
+/**
+ * Write: Read-back verification of the written data failed.
+ *
+ * The write was accepted and executed, but at least one word did not read back as the value
+ * supplied in @c src. The affected words are consumed and cannot be reprogrammed.
+ */
+#define IRONSIDE_SE_OICR_ERROR_IO                 (7)
+/**
+ * Write: At least one word in the requested range has already been programmed.
+ *
+ * The write is rejected before any word is modified, so the OICR contents are unchanged.
+ * A word is considered unprogrammed only while it reads as all ones (0xFFFFFFFF).
+ */
+#define IRONSIDE_SE_OICR_ERROR_ALREADY_PROGRAMMED (8)
+/**
+ * Read/Write: The OTP layer reported a failure that the service does not recognize.
+ *
+ * This is a catch-all for error conditions that have no dedicated code above. No such
+ * condition is currently reachable, so receiving this code indicates a defect or an
+ * unhandled hardware state rather than a misuse of the API.
+ *
+ * @warning Unlike @c IRONSIDE_SE_OICR_ERROR_BUSY, this code carries no guarantee about what
+ *          the operation did before it failed. On write, the requested range may have been
+ *          partially programmed. Retrying is not meaningful.
+ */
+#define IRONSIDE_SE_OICR_ERROR_UNEXPECTED_ERROR   (9)
+
+/**
+ * @}
+ */
+
+/**
+ * @brief Read data from the OICR (OTP Image Configuration Region).
+ *
+ * Reads @p word_count consecutive 32-bit words, starting at @p word_offset words into the
+ * OICR, into @p dst. The read is served only if the calling domain has read permission for
+ * the whole requested range and write permission for the whole destination buffer.
+ *
+ * The operation is thread-safe and mutually exclusive with other OTP operations. On any
+ * error, the contents of @p dst are undefined.
+ *
+ * @param word_offset Offset in 32-bit words from the start of OICR.
+ * @param word_count  Number of 32-bit words to read. Must be non-zero.
+ * @param dst         Pointer to destination buffer. Must be 4-byte aligned and large enough
+ *                    to hold @p word_count words.
+ *
+ * @warning IronSide SE writes @p dst directly, bypassing the caller's data cache. If @p dst
+ *          is in a cacheable address range, the caller must invalidate that range after this
+ *          function returns, otherwise the CPU may observe stale data.
+ *
+ * @retval 0 on success.
+ * @retval -IRONSIDE_SE_OICR_ERROR_INVALID_PARAM if word_count is 0, dst is NULL, dst is not
+ *         4-byte aligned, or the requested range is not fully contained within the OICR.
+ * @retval -IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_OICR if the requested OICR range is not
+ *         readable by the calling domain.
+ * @retval -IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_DST if the destination buffer is not
+ *         writable by the calling domain.
+ * @retval -IRONSIDE_SE_OICR_ERROR_BUSY if the OTP is in use and did not become available
+ *         within the timeout. The call may be retried.
+ * @retval -IRONSIDE_SE_OICR_ERROR_TIMEOUT if the OTP controller did not become ready within
+ *         the timeout.
+ * @retval -IRONSIDE_SE_OICR_ERROR_UNEXPECTED_ERROR if the OTP layer reported an error the
+ *         service does not recognize.
+ * @returns Positive status from @ref ironside_se_call_status_codes if reported by IronSide call.
+ */
+int ironside_se_oicr_read(uint32_t word_offset, uint32_t word_count, uint32_t *dst);
+
+/**
+ * @brief Write data to the OICR (OTP Image Configuration Region).
+ *
+ * Programs @p word_count consecutive 32-bit words, starting at @p word_offset words into the
+ * OICR, from @p src, then reads the range back to verify it. The write is served only if the
+ * calling domain has write permission for the whole requested range and read permission for
+ * the whole source buffer.
+ *
+ * The operation is thread-safe and mutually exclusive with other OTP operations.
+ *
+ * @note The OICR is one-time programmable. Every word in the requested range must still be
+ *       unprogrammed, meaning it reads as all ones (0xFFFFFFFF), otherwise the whole request
+ *       is rejected with @c IRONSIDE_SE_OICR_ERROR_ALREADY_PROGRAMMED before anything is
+ *       modified. A word that has been programmed can never be rewritten, not even to the
+ *       same value.
+ *
+ * @warning A failed write does not roll back. If the call fails with
+ *          @c IRONSIDE_SE_OICR_ERROR_TIMEOUT, @c IRONSIDE_SE_OICR_ERROR_IO or
+ *          @c IRONSIDE_SE_OICR_ERROR_UNEXPECTED_ERROR, part of the range may already be
+ *          programmed and is permanently consumed. Only the error codes returned before
+ *          programming starts leave the OICR untouched.
+ *
+ * @param word_offset Offset in 32-bit words from the start of OICR.
+ * @param word_count  Number of 32-bit words to write. Must be non-zero.
+ * @param src         Pointer to source buffer. Must be 4-byte aligned and hold at least
+ *                    @p word_count words.
+ *
+ * @warning IronSide SE reads @p src directly, bypassing the caller's data cache. If @p src is
+ *          in a cacheable address range, the caller must flush that range before calling this
+ *          function, otherwise stale data may be programmed.
+ *
+ * @retval 0 on success.
+ * @retval -IRONSIDE_SE_OICR_ERROR_INVALID_PARAM if word_count is 0, src is NULL, src is not
+ *         4-byte aligned, or the requested range is not fully contained within the OICR.
+ * @retval -IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_OICR if the requested OICR range is not
+ *         writable by the calling domain.
+ * @retval -IRONSIDE_SE_OICR_ERROR_NO_PERMISSION_SRC if the source buffer is not readable by
+ *         the calling domain.
+ * @retval -IRONSIDE_SE_OICR_ERROR_BUSY if the OTP is in use and did not become available
+ *         within the timeout. Nothing was programmed, so the call may be retried.
+ * @retval -IRONSIDE_SE_OICR_ERROR_TIMEOUT if the OTP controller did not become ready within
+ *         the timeout. The range may be partially programmed.
+ * @retval -IRONSIDE_SE_OICR_ERROR_IO if the data read back after programming did not match
+ *         @p src. The range is programmed but holds unexpected data.
+ * @retval -IRONSIDE_SE_OICR_ERROR_ALREADY_PROGRAMMED if any word in the requested range has
+ *         already been programmed. Nothing was modified.
+ * @retval -IRONSIDE_SE_OICR_ERROR_UNEXPECTED_ERROR if the OTP layer reported an error the
+ *         service does not recognize. The range may be partially programmed.
+ * @returns Positive status from @ref ironside_se_call_status_codes if reported by IronSide call.
+ */
+int ironside_se_oicr_write(uint32_t word_offset, uint32_t word_count, const uint32_t *src);
 
 /** @} */
 
