@@ -39,6 +39,7 @@ class PartitionInfo(NamedTuple):
 
 
 PERIPHCONF_ENTRY_SIZE = c.sizeof(c_types.PeriphconfEntry)
+MPCCONF_ENTRY_SIZE = c.sizeof(c_types.MpcconfEntry)
 
 
 def validate_secure_storage_partitions(args: argparse.Namespace) -> None:
@@ -345,7 +346,11 @@ def add_parser(subparsers: SubParsers) -> argparse.ArgumentParser:
         default=[],
         action="append",
         type=argparse.FileType("rb"),
-        help="Path to an ELF file to extract MPCCONF data from.",
+        help=(
+            "Path to an ELF file to extract MPCCONF data from. Can be provided multiple times. "
+            "The MPCCONF entries from each ELF file are combined in order and cleared of "
+            "duplicate entries. Different entries for the same register are an error."
+        ),
     )
     parser.add_argument(
         "--mpcconf-section-name",
@@ -504,7 +509,10 @@ def add_parser(subparsers: SubParsers) -> argparse.ArgumentParser:
         default=[],
         action="append",
         type=argparse.FileType("rb"),
-        help="Path to an ELF file to extract secondary MPCCONF data from.",
+        help=(
+            "Path to an ELF file to extract secondary MPCCONF data from. Can be provided "
+            "multiple times, with the same handling as --in-mpcconf-elf."
+        ),
     )
     parser.add_argument(
         "--out-secondary-mpcconf-hex",
@@ -638,12 +646,6 @@ def cmd_handler(args: argparse.Namespace) -> None:
                 "--in-mpcconf-elf/--in-secondary-mpcconf-elf is used"
             )
 
-        if len(args.in_mpcconf_elfs) > 1:
-            raise ScriptError("currently only one --in-mpcconf-elf argument is supported")
-
-        if len(args.in_secondary_mpcconf_elfs) > 1:
-            raise ScriptError("currently only one --in-secondary-mpcconf-elf argument is supported")
-
         # Validate secondary argument dependencies
         if args.secondary and args.secondary_address is None:
             raise ScriptError("--secondary-address is required when --secondary is used")
@@ -754,20 +756,26 @@ def cmd_handler(args: argparse.Namespace) -> None:
             uicr.MPCCONF.ENABLE = c_types.UICR_ENABLED
             uicr.MPCCONF.ADDRESS = args.mpcconf_address
 
-            # MAXCOUNT is given in number of 16-byte MPC
-            # configuration entries and mpcconf_size is given in
+            # MAXCOUNT is given in number of MPC configuration
+            # entries and mpcconf_size is given in
             # bytes. When setting MAXCOUNT based on the
             # mpcconf_size we must first assert that
             # mpcconf_size has not been misconfigured.
-            if args.mpcconf_size % 16 != 0:
+            if args.mpcconf_size % MPCCONF_ENTRY_SIZE != 0:
                 raise ScriptError(
-                    f"args.mpcconf_size was {args.mpcconf_size}, but must be divisible by 16"
+                    f"args.mpcconf_size was {args.mpcconf_size}, but must be divisible by "
+                    f"{MPCCONF_ENTRY_SIZE}"
                 )
 
-            uicr.MPCCONF.MAXCOUNT = args.mpcconf_size // 16
+            uicr.MPCCONF.MAXCOUNT = args.mpcconf_size // MPCCONF_ENTRY_SIZE
 
         if args.out_mpcconf_hex:
-            mpcconf = extract_mpcconf(args.in_mpcconf_elfs, args.mpcconf_section_name)
+            mpcconf = extract_and_combine_mpcconfs(args.in_mpcconf_elfs, args.mpcconf_section_name)
+            if len(mpcconf) > args.mpcconf_size:
+                raise ScriptError(
+                    f"MPCCONF entries ({len(mpcconf)} bytes) do not fit in the MPCCONF "
+                    f"partition ({args.mpcconf_size} bytes)"
+                )
             padding_len = args.mpcconf_size - len(mpcconf)
             mpcconf_final = mpcconf + bytes([0xFF for _ in range(padding_len)])
             mpcconf_hex.frombytes(mpcconf_final, offset=args.mpcconf_address)
@@ -841,23 +849,30 @@ def cmd_handler(args: argparse.Namespace) -> None:
                 uicr.SECONDARY.MPCCONF.ENABLE = c_types.UICR_ENABLED
                 uicr.SECONDARY.MPCCONF.ADDRESS = args.secondary_mpcconf_address
 
-                # MAXCOUNT is given in number of 16-byte MPC
-                # configuration entries and secondary_mpcconf_size is given in
+                # MAXCOUNT is given in number of MPC configuration
+                # entries and secondary_mpcconf_size is given in
                 # bytes. When setting MAXCOUNT based on the
                 # secondary_mpcconf_size we must first assert that
                 # secondary_mpcconf_size has not been misconfigured.
-                if args.secondary_mpcconf_size % 16 != 0:
+                if args.secondary_mpcconf_size % MPCCONF_ENTRY_SIZE != 0:
                     raise ScriptError(
                         f"args.secondary_mpcconf_size was {args.secondary_mpcconf_size}, "
-                        f"but must be divisible by 16"
+                        f"but must be divisible by {MPCCONF_ENTRY_SIZE}"
                     )
 
-                uicr.SECONDARY.MPCCONF.MAXCOUNT = args.secondary_mpcconf_size // 16
+                uicr.SECONDARY.MPCCONF.MAXCOUNT = (
+                    args.secondary_mpcconf_size // MPCCONF_ENTRY_SIZE
+                )
 
             if args.out_secondary_mpcconf_hex:
-                secondary_mpcconf = extract_mpcconf(
+                secondary_mpcconf = extract_and_combine_mpcconfs(
                     args.in_secondary_mpcconf_elfs, args.mpcconf_section_name
                 )
+                if len(secondary_mpcconf) > args.secondary_mpcconf_size:
+                    raise ScriptError(
+                        f"Secondary MPCCONF entries ({len(secondary_mpcconf)} bytes) do not fit "
+                        f"in the secondary MPCCONF partition ({args.secondary_mpcconf_size} bytes)"
+                    )
                 padding_len = args.secondary_mpcconf_size - len(secondary_mpcconf)
                 secondary_mpcconf_final = secondary_mpcconf + bytes(
                     [0xFF for _ in range(padding_len)]
@@ -975,21 +990,47 @@ def cmd_handler(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def extract_mpcconf(elf_files: list[argparse.FileType], mpcconf_section_name: str) -> bytes:
-    if not elf_files:
-        return b""
-    elf_file = elf_files[0]
-    elf = ELFFile(elf_file)
-    conf_section = elf.get_section_by_name(mpcconf_section_name)
-    if conf_section is None:
-        return b""
-    data = conf_section.data()
-    if len(data) % 16 != 0:
-        raise ScriptError(
-            f"{elf_file.name} MPCCONF section '{mpcconf_section_name}' has size "
-            f"{len(data)}, which is not aligned to the entry size of 16 bytes"
-        )
-    return data
+def extract_and_combine_mpcconfs(
+    elf_files: list[argparse.FileType], mpcconf_section_name: str
+) -> bytes:
+    combined_mpcconf: list[bytes] = []
+    entry_sources: dict[int, tuple[bytes, str]] = {}
+
+    for elf_file in elf_files:
+        elf = ELFFile(elf_file)
+        conf_section = elf.get_section_by_name(mpcconf_section_name)
+        if conf_section is None:
+            continue
+
+        data = conf_section.data()
+        if len(data) % MPCCONF_ENTRY_SIZE != 0:
+            raise ScriptError(
+                f"{elf_file.name} MPCCONF section '{mpcconf_section_name}' has size "
+                f"{len(data)}, which is not aligned to the entry size of "
+                f"{MPCCONF_ENTRY_SIZE} bytes"
+            )
+
+        num_entries = len(data) // MPCCONF_ENTRY_SIZE
+        mpcconf = (c_types.MpcconfEntry * num_entries).from_buffer_copy(data)
+
+        for entry in mpcconf:
+            regptr = entry.config0 & c_types.MPCCONF_ENTRY_CONFIG0_REGPTR_Msk
+            entry_bytes = bytes(entry)
+
+            # Images built from the same devicetree may provide identical entries.
+            if regptr in entry_sources:
+                previous_entry, previous_source = entry_sources[regptr]
+                if entry_bytes == previous_entry:
+                    continue
+                raise ScriptError(
+                    f"Conflicting MPCCONF entries for register 0x{regptr:08x} in "
+                    f"{previous_source} and {elf_file.name}"
+                )
+
+            entry_sources[regptr] = (entry_bytes, elf_file.name)
+            combined_mpcconf.append(entry_bytes)
+
+    return b"".join(combined_mpcconf)
 
 
 def extract_and_combine_periphconfs(
