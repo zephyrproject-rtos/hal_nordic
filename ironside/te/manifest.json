@@ -1,0 +1,8 @@
+{
+  "name": "ironside-integration-kit",
+  "channel": "release",
+  "ref": "ironside-integration-kit_2026.12.00",
+  "supported_feature_level": 1,
+  "version": "2026.12.00",
+  "download_base_url": "https://files.nordicsemi.com/artifactory/IronSide/internal/te"
+}
